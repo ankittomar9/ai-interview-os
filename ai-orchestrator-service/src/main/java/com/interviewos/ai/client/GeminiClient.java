@@ -4,13 +4,15 @@ import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
 import com.interviewos.ai.config.AiProviderProperties;
 import com.interviewos.ai.model.ModelProvider;
-import lombok.RequiredArgsConstructor;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.beans.factory.annotation.Autowired;
+import org.springframework.beans.factory.annotation.Value;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
 
 import java.util.Base64;
+import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 
@@ -19,13 +21,37 @@ import java.util.Map;
  */
 @Slf4j
 @Component
-@RequiredArgsConstructor
 public class GeminiClient implements AiClient {
 
     private final RestClient.Builder restClientBuilder;
     private final AiProviderProperties providerProperties;
     private final ObjectMapper objectMapper;
     private final com.interviewos.ai.service.EgressTracker egressTracker;
+    private String thinkingBudgetRaw = "";
+
+    @Autowired
+    public GeminiClient(
+            RestClient.Builder restClientBuilder,
+            AiProviderProperties providerProperties,
+            ObjectMapper objectMapper,
+            com.interviewos.ai.service.EgressTracker egressTracker,
+            @Value("${ai.providers.gemini.thinking-budget:${GEMINI_THINKING_BUDGET:}}") String thinkingBudgetRaw
+    ) {
+        this.restClientBuilder = restClientBuilder;
+        this.providerProperties = providerProperties;
+        this.objectMapper = objectMapper;
+        this.egressTracker = egressTracker;
+        this.thinkingBudgetRaw = thinkingBudgetRaw != null ? thinkingBudgetRaw : "";
+    }
+
+    public GeminiClient(
+            RestClient.Builder restClientBuilder,
+            AiProviderProperties providerProperties,
+            ObjectMapper objectMapper,
+            com.interviewos.ai.service.EgressTracker egressTracker
+    ) {
+        this(restClientBuilder, providerProperties, objectMapper, egressTracker, "");
+    }
 
     @jakarta.annotation.PostConstruct
     public void validateConfiguration() {
@@ -100,6 +126,19 @@ public class GeminiClient implements AiClient {
             parts = List.of(Map.of("text", userPrompt));
         }
 
+        // QB-59: optional thinkingConfig.thinkingBudget in generationConfig when set
+        Map<String, Object> generationConfig = new LinkedHashMap<>();
+        generationConfig.put("temperature", 0.3);
+        generationConfig.put("response_mime_type", "application/json");
+        if (thinkingBudgetRaw != null && !thinkingBudgetRaw.isBlank()) {
+            try {
+                int budget = Integer.parseInt(thinkingBudgetRaw.trim());
+                generationConfig.put("thinkingConfig", Map.of("thinkingBudget", budget));
+            } catch (NumberFormatException nfe) {
+                log.warn("QB-59: Ignoring invalid ai.providers.gemini.thinking-budget='{}'", thinkingBudgetRaw);
+            }
+        }
+
         Map<String, Object> requestPayload = Map.of(
                 "system_instruction", Map.of(
                         "parts", List.of(Map.of("text", systemInstruction))
@@ -107,10 +146,7 @@ public class GeminiClient implements AiClient {
                 "contents", List.of(
                         Map.of("parts", parts)
                 ),
-                "generationConfig", Map.of(
-                        "temperature", 0.3,
-                        "response_mime_type", "application/json"
-                )
+                "generationConfig", generationConfig
         );
 
         RestClient restClient = restClientBuilder.build();

@@ -29,8 +29,6 @@ import { Chip } from './ui/Chip';
 import { ScoreRing } from './ui/ScoreRing';
 import { RadarChart } from './ui/RadarChart';
 import { RubricCard } from './ui/RubricCard';
-import { FloatingAiOrb } from './ai/FloatingAiOrb';
-import { AiAssistantPanel } from './ai/AiAssistantPanel';
 import { ReplayStreamToggle } from './ui/ReplayStreamToggle';
 import { ReferenceApproaches } from './learn/ReferenceApproaches';
 
@@ -62,17 +60,8 @@ export const DiagnosticReportView: React.FC<Props> = ({ report, onRestart, onNav
     droppedChunks?: Array<{ seq: number; kind: string; reason: string; timestamp?: string }>;
   } | null>(null);
   const [replayStreamKind, setReplayStreamKind] = useState<'camera' | 'screen'>('camera');
-  const [isAiPanelOpen, setIsAiPanelOpen] = useState(() => sessionStorage.getItem('ai.panel.report') === 'true');
   const videoRef = useRef<HTMLVideoElement>(null);
   const [videoCurrentTime, setVideoCurrentTime] = useState<number>(0);
-
-  const toggleAiPanel = () => {
-    setIsAiPanelOpen((prev) => {
-      const next = !prev;
-      sessionStorage.setItem('ai.panel.report', String(next));
-      return next;
-    });
-  };
 
   const [verificationReceipt, setVerificationReceipt] = useState<VerificationReceipt | null>(null);
   const [sessionStatus, setSessionStatus] = useState<string | null>(null);
@@ -203,19 +192,8 @@ export const DiagnosticReportView: React.FC<Props> = ({ report, onRestart, onNav
       ? Math.round(candidateMessages.reduce((sum, m) => sum + (m.estimatedWpm || 0), 0) / candidateMessages.length)
       : 0;
 
-    const calculateIntegrityScore = (copies: number, pastes: number, tabSwitches: number, suspiciousTurns: number, totalTurns: number) => {
-      if (totalTurns === 0) return 100;
-      let score = 100;
-      // Penalize copy events (-10 per copy)
-      score -= copies * 10;
-      // Penalize excessive pastes (-5 per paste beyond 2)
-      score -= Math.max(0, pastes - 2) * 5;
-      // Penalize tab switches (-3 per switch beyond 1)
-      score -= Math.max(0, tabSwitches - 1) * 3;
-      // Penalize suspicious typing (-20 per suspicious turn)
-      score -= suspiciousTurns * 20;
-      return Math.max(0, Math.min(100, score));
-    };
+    // QB-59: single source of truth for integrity score (server-side proctor telemetry in scorecard)
+    const serverIntegrityScore = report.scorecard?.integrityScore ?? 100;
 
     return {
       totalKeystrokes,
@@ -224,9 +202,9 @@ export const DiagnosticReportView: React.FC<Props> = ({ report, onRestart, onNav
       totalTabSwitches,
       suspiciousTurns,
       avgWpm,
-      integrityScore: calculateIntegrityScore(totalCopies, totalPastes, totalTabSwitches, suspiciousTurns, candidateMessages.length)
+      integrityScore: serverIntegrityScore
     };
-  }, [transcriptList]);
+  }, [transcriptList, report.scorecard?.integrityScore]);
 
   const getVerdictChip = (verdict: string) => {
     switch (verdict) {
@@ -1253,28 +1231,7 @@ export const DiagnosticReportView: React.FC<Props> = ({ report, onRestart, onNav
 
       </main>
 
-      {/* FLOATING AI ORB & ASSISTANT PANEL */}
-      <FloatingAiOrb
-        isOpen={isAiPanelOpen}
-        onToggle={toggleAiPanel}
-        isAiSpeaking={false}
-        hasUnread={false}
-        stackAbove="none"
-      />
-
-      <AiAssistantPanel
-        open={isAiPanelOpen}
-        onClose={() => {
-          setIsAiPanelOpen(false);
-          sessionStorage.setItem('ai.panel.report', 'false');
-        }}
-        mode="review"
-        personaName="Dr. Anya Chen"
-        personaTitle="AI Principal Bar Raiser"
-        currentStage="Audited Transcript"
-        transcript={transcriptList}
-        stackAbove="none"
-      />
+      {/* QB-59: coach orb and assistant panel unmounted on Diagnostic Report view */}
     </div>
   );
 };

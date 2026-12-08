@@ -87,7 +87,8 @@ class EvaluationReportServiceTest {
         DiagnosticReportResponse report = evaluationReportService.generateReport(1L);
 
         assertThat(report.scorecard().technicalAccuracy()).isLessThanOrEqualTo(60);
-        assertThat(report.scorecard().codeQuality()).isLessThanOrEqualTo(40);
+        // QB-59: FIX-01 uncaps baseline to min(100, 50 + round(0.3 * executionScore)) -> 50 when executionScore == 0
+        assertThat(report.scorecard().codeQuality()).isEqualTo(50);
         assertThat(report.verdict()).isNotEqualTo(HiringVerdict.STRONG_HIRE);
         assertThat(report.verdict()).isNotEqualTo(HiringVerdict.HIRE);
         assertThat(report.llmGenerated()).isFalse();

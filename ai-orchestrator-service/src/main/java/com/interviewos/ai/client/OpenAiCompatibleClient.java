@@ -10,6 +10,7 @@ import org.springframework.http.HttpHeaders;
 import org.springframework.http.MediaType;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.RestClient;
+import org.springframework.web.client.RestClientResponseException;
 
 import java.util.Base64;
 import java.util.List;
@@ -82,13 +83,20 @@ public class OpenAiCompatibleClient implements AiClient {
         List<String> modelCandidates;
         if (provider == ModelProvider.GROQ) {
             String resolvedFromConfig = config != null ? config.getEffectiveModelFor(customModel) : null;
+            String fallbackDefault = (config != null && config.defaultModel() != null && !isTaskKeyword(config.defaultModel()))
+                    ? config.defaultModel()
+                    : "openai/gpt-oss-120b";
             String requested = (resolvedFromConfig != null && !resolvedFromConfig.isBlank() && !isTaskKeyword(resolvedFromConfig))
                     ? resolvedFromConfig
                     : ((customModel != null && !customModel.isBlank() && !isTaskKeyword(customModel))
                             ? customModel
-                            : (config != null && config.defaultModel() != null && !isTaskKeyword(config.defaultModel())
-                                    ? config.defaultModel()
-                                    : "openai/gpt-oss-120b"));
+                            : fallbackDefault);
+            // QB-59: reject foreign/unlisted model names (e.g. gemini-*) against GROQ allowedModels
+            if (config != null && config.allowedModels() != null && !config.allowedModels().isEmpty()
+                    && !config.allowedModels().contains(requested)) {
+                log.warn("QB-59: Requested GROQ model '{}' not in allowedModels; falling back to '{}'", requested, fallbackDefault);
+                requested = fallbackDefault;
+            }
 
             List<String> rawFallbacks = (config != null && config.fallbackModels() != null)
                     ? config.fallbackModels()
@@ -164,6 +172,15 @@ public class OpenAiCompatibleClient implements AiClient {
                         .body(String.class);
 
                 return extractContentFromChatCompletion(provider, rawResponse);
+            } catch (RestClientResponseException rce) {
+                lastException = rce;
+                int status = rce.getStatusCode().value();
+                // QB-59: 401/403 invalid/unauthorized key — abort candidate loop immediately
+                if (status == 401 || status == 403) {
+                    log.warn("QB-59: Provider {} returned HTTP {}; aborting fallback model loop.", provider, status);
+                    throw rce;
+                }
+                log.warn("⚠️ Provider {} model '{}' execution notice: {}. Trying next fallback model if available...", provider, targetModel, rce.getMessage());
             } catch (Exception e) {
                 lastException = e;
                 log.warn("⚠️ Provider {} model '{}' execution notice: {}. Trying next fallback model if available...", provider, targetModel, e.getMessage());

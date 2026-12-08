@@ -145,9 +145,16 @@ public class EvaluationReportService {
         }
 
         // 3. Deterministic Ground Truth Execution Score & Problem Extraction
-        List<SessionServiceClient.TranscriptMessageDto> executionTurns = transcript.stream()
-                .filter(m -> "CODE_EXECUTION".equalsIgnoreCase(m.messageType()))
-                .toList();
+        // QB-59: FIX-03 — prefer structured submissionsLedger; keep regex ONLY as legacy fallback when ledger is empty
+        List<SessionServiceClient.SubmissionEntryDto> submissionsLedger = List.of();
+        try {
+            List<SessionServiceClient.SubmissionEntryDto> fetchedLedger = sessionClient.getSessionSubmissions(sessionId);
+            if (fetchedLedger != null) {
+                submissionsLedger = fetchedLedger;
+            }
+        } catch (Exception e) {
+            log.warn("Could not retrieve submissionsLedger for session {}, falling back to transcript: {}", sessionId, e.getMessage());
+        }
 
         List<SessionServiceClient.TranscriptMessageDto> engineErrorTurns = transcript.stream()
                 .filter(m -> "ENGINE_ERROR".equalsIgnoreCase(m.messageType()) ||
@@ -157,64 +164,139 @@ public class EvaluationReportService {
         double bestRatio = 0.0;
         int compileErrorCount = 0;
         boolean hasTimeout = false;
-        int totalExecutionRuns = executionTurns.size();
-        int totalEngineErrors = engineErrorTurns.size();
-        boolean allExecutionsFailedByEngine = totalExecutionRuns == 0 && totalEngineErrors > 0;
+        boolean recovered = false;
+        boolean seenFailureBeforePass = false;
+        int totalExecutionRuns = 0;
+        int ledgerEngineErrors = 0;
         List<AiRubricClient.ExecutionDto> executionDtos = new ArrayList<>();
         String latestCodeSnippet = "";
         String extractedProblemSlug = null;
 
-        Pattern execPattern = Pattern.compile("(?i)(\\d+)/(\\d+)\\s*tests?\\s*passed\\s*\\(([^)]+)\\)(?:\\s*in\\s*([\\d.]+)ms)?");
         Pattern slugPattern = Pattern.compile("\\[problem:([^\\]]+)\\]");
 
-        for (SessionServiceClient.TranscriptMessageDto turn : transcript) {
-            if (turn.codeSnippet() != null && !turn.codeSnippet().isBlank()) {
-                latestCodeSnippet = turn.codeSnippet();
-            }
-
-            if (turn.content() != null) {
-                Matcher sm = slugPattern.matcher(turn.content());
-                if (sm.find()) {
-                    extractedProblemSlug = sm.group(1).trim();
+        if (!submissionsLedger.isEmpty()) {
+            for (SessionServiceClient.SubmissionEntryDto entry : submissionsLedger) {
+                String status = entry.status() != null ? entry.status() : "UNKNOWN";
+                if (status.toUpperCase().contains("ENGINE_UNAVAILABLE") || status.toUpperCase().contains("ENGINE_ERROR")) {
+                    ledgerEngineErrors++;
+                    continue;
                 }
-            }
+                totalExecutionRuns++;
+                int passed = entry.passedTests();
+                int total = entry.totalTests();
+                double execTimeMs = entry.executionTimeMs();
 
-            if ("CODE_EXECUTION".equalsIgnoreCase(turn.messageType())) {
-                String content = turn.content() != null ? turn.content() : "";
-                int passed = 0;
-                int total = 0;
-                String status = "UNKNOWN";
-                double execTimeMs = 0.0;
-
-                Matcher m = execPattern.matcher(content);
-                if (m.find()) {
-                    passed = Integer.parseInt(m.group(1));
-                    total = Integer.parseInt(m.group(2));
-                    status = m.group(3);
-                    if (m.group(4) != null) {
-                        try {
-                            execTimeMs = Double.parseDouble(m.group(4));
-                        } catch (NumberFormatException ignored) {}
+                boolean runPassed = total > 0 && ("PASSED".equalsIgnoreCase(status) || passed == total);
+                if (runPassed) {
+                    if (seenFailureBeforePass) {
+                        recovered = true;
                     }
+                } else {
+                    seenFailureBeforePass = true;
                 }
 
-                if ("COMPILE_ERROR".equalsIgnoreCase(status) || content.contains("COMPILE_ERROR")) {
+                if ("COMPILE_ERROR".equalsIgnoreCase(status)) {
                     compileErrorCount++;
                 }
-                if ("TIMEOUT".equalsIgnoreCase(status) || content.contains("TIMEOUT")) {
+                if ("TIMEOUT".equalsIgnoreCase(status)) {
                     hasTimeout = true;
                 }
-
                 if (total > 0) {
                     double ratio = (double) passed / total;
                     if (ratio > bestRatio) {
                         bestRatio = ratio;
                     }
                 }
+                if (entry.problemSlug() != null && !entry.problemSlug().isBlank()) {
+                    extractedProblemSlug = entry.problemSlug().trim();
+                }
+                if (entry.codeSnippet() != null && !entry.codeSnippet().isBlank()) {
+                    latestCodeSnippet = entry.codeSnippet();
+                }
+                executionDtos.add(new AiRubricClient.ExecutionDto(status, passed, total, execTimeMs, entry.memoryUsedMb()));
+            }
+            for (SessionServiceClient.TranscriptMessageDto turn : transcript) {
+                if ("CODE_EXECUTION".equalsIgnoreCase(turn.messageType())) {
+                    continue;
+                }
+                if ((latestCodeSnippet == null || latestCodeSnippet.isBlank()) && turn.codeSnippet() != null && !turn.codeSnippet().isBlank()) {
+                    latestCodeSnippet = turn.codeSnippet();
+                }
+                if (extractedProblemSlug == null && turn.content() != null) {
+                    Matcher sm = slugPattern.matcher(turn.content());
+                    if (sm.find()) {
+                        extractedProblemSlug = sm.group(1).trim();
+                    }
+                }
+            }
+        } else {
+            List<SessionServiceClient.TranscriptMessageDto> executionTurns = transcript.stream()
+                    .filter(m -> "CODE_EXECUTION".equalsIgnoreCase(m.messageType()))
+                    .toList();
+            totalExecutionRuns = executionTurns.size();
+            Pattern execPattern = Pattern.compile("(?i)(\\d+)/(\\d+)\\s*tests?\\s*passed\\s*\\(([^)]+)\\)(?:\\s*in\\s*([\\d.]+)ms)?");
 
-                executionDtos.add(new AiRubricClient.ExecutionDto(status, passed, total, execTimeMs, 0.0));
+            for (SessionServiceClient.TranscriptMessageDto turn : transcript) {
+                if (turn.codeSnippet() != null && !turn.codeSnippet().isBlank()) {
+                    latestCodeSnippet = turn.codeSnippet();
+                }
+
+                if (turn.content() != null) {
+                    Matcher sm = slugPattern.matcher(turn.content());
+                    if (sm.find()) {
+                        extractedProblemSlug = sm.group(1).trim();
+                    }
+                }
+
+                if ("CODE_EXECUTION".equalsIgnoreCase(turn.messageType())) {
+                    String content = turn.content() != null ? turn.content() : "";
+                    int passed = 0;
+                    int total = 0;
+                    String status = "UNKNOWN";
+                    double execTimeMs = 0.0;
+
+                    Matcher m = execPattern.matcher(content);
+                    if (m.find()) {
+                        passed = Integer.parseInt(m.group(1));
+                        total = Integer.parseInt(m.group(2));
+                        status = m.group(3);
+                        if (m.group(4) != null) {
+                            try {
+                                execTimeMs = Double.parseDouble(m.group(4));
+                            } catch (NumberFormatException ignored) {}
+                        }
+                    }
+
+                    if ("COMPILE_ERROR".equalsIgnoreCase(status) || content.contains("COMPILE_ERROR")) {
+                        compileErrorCount++;
+                    }
+                    if ("TIMEOUT".equalsIgnoreCase(status) || content.contains("TIMEOUT")) {
+                        hasTimeout = true;
+                    }
+
+                    boolean runPassed = total > 0 && ("PASSED".equalsIgnoreCase(status) || passed == total);
+                    if (runPassed) {
+                        if (seenFailureBeforePass) {
+                            recovered = true;
+                        }
+                    } else {
+                        seenFailureBeforePass = true;
+                    }
+
+                    if (total > 0) {
+                        double ratio = (double) passed / total;
+                        if (ratio > bestRatio) {
+                            bestRatio = ratio;
+                        }
+                    }
+
+                    executionDtos.add(new AiRubricClient.ExecutionDto(status, passed, total, execTimeMs, 0.0));
+                }
             }
         }
+
+        int totalEngineErrors = Math.max(engineErrorTurns.size(), ledgerEngineErrors);
+        boolean allExecutionsFailedByEngine = totalExecutionRuns == 0 && totalEngineErrors > 0;
 
         int executionScore = (int) Math.round(bestRatio * 100);
         if (totalExecutionRuns == 0) {
@@ -297,16 +379,28 @@ public class EvaluationReportService {
         String executiveSummary;
         String rubricJson = null;
 
+        String trackUpper = session.track() != null ? session.track().toUpperCase() : "CODING";
+        boolean isCodingTrack = !trackUpper.contains("BEHAVIORAL")
+                && !trackUpper.contains("LEADERSHIP")
+                && !trackUpper.contains("RESUME")
+                && !trackUpper.contains("SYSTEM_DESIGN")
+                && !trackUpper.contains("ARCHITECTURE")
+                && !trackUpper.contains("HLD")
+                && !trackUpper.contains("AGENTIC")
+                && !trackUpper.contains("INCIDENT")
+                && !trackUpper.contains("TROUBLESHOOT");
+        List<AiRubricClient.DimensionScoreDto> scoredDimensions = List.of();
+
         if (rubricOpt.isPresent() && rubricOpt.get().llmGenerated() && rubricOpt.get().dimensions() != null && !rubricOpt.get().dimensions().isEmpty()) {
             AiRubricClient.RubricResponseDto rubric = rubricOpt.get();
             rubricLlmGenerated = true;
+            scoredDimensions = rubric.dimensions();
 
             Map<String, Integer> dimScores = new HashMap<>();
             for (AiRubricClient.DimensionScoreDto d : rubric.dimensions()) {
                 dimScores.put(d.dimension().toUpperCase(), d.score());
             }
 
-            String trackUpper = session.track() != null ? session.track().toUpperCase() : "CODING";
             int reqScore;
             int algoScore;
             int edgeScore;
@@ -331,6 +425,20 @@ public class EvaluationReportService {
                 edgeScore = dimScores.getOrDefault("TRADE_OFFS", 60);
                 commScore = dimScores.getOrDefault("COMMUNICATION_DESIGN", 60);
                 reqScore = dimScores.getOrDefault("RIGOR", 60);
+            } else if (trackUpper.contains("AGENTIC")) {
+                // QB-59: FIX-13/FIX-02 — AGENTIC_ENGINEERING dimension mapping
+                algoScore = dimScores.getOrDefault("TOOL_ORCHESTRATION", 60);
+                codeScore = dimScores.getOrDefault("EVALUATION_RIGOR", 60);
+                edgeScore = dimScores.getOrDefault("CONTEXT_MANAGEMENT", 60);
+                commScore = dimScores.getOrDefault("PROMPT_ENGINEERING", 60);
+                reqScore = dimScores.getOrDefault("SAFETY_GUARDRAILS", 60);
+            } else if (trackUpper.contains("INCIDENT") || trackUpper.contains("TROUBLESHOOT")) {
+                // QB-59: FIX-13/FIX-02 — SYSTEM_TROUBLESHOOTING dimension mapping
+                algoScore = dimScores.getOrDefault("TRIAGE_ACCURACY", 60);
+                codeScore = dimScores.getOrDefault("MITIGATION_SPEED", 60);
+                edgeScore = dimScores.getOrDefault("ROOT_CAUSE_ANALYSIS", 60);
+                commScore = dimScores.getOrDefault("COMMUNICATION_INCIDENT", 60);
+                reqScore = dimScores.getOrDefault("POSTMORTEM_QUALITY", 60);
             } else {
                 reqScore = dimScores.getOrDefault("REQUIREMENTS_CLARIFICATION", 40);
                 algoScore = dimScores.getOrDefault("ALGORITHMIC_REASONING", 40);
@@ -339,7 +447,6 @@ public class EvaluationReportService {
                 codeScore = dimScores.getOrDefault("CODE_QUALITY", 40);
             }
 
-            boolean isCodingTrack = !trackUpper.contains("BEHAVIORAL") && !trackUpper.contains("RESUME") && !trackUpper.contains("SYSTEM_DESIGN");
             if (!isCodingTrack || executionUnverifiable) {
                 technicalScore = algoScore;
                 codeQualityScore = codeScore;
@@ -368,6 +475,7 @@ public class EvaluationReportService {
             List<AiRubricClient.DimensionScoreDto> filteredDimensions = rubric.dimensions().stream()
                     .filter(d -> isDimensionApplicable(d.dimension(), executedSectionTypes, session.track()))
                     .toList();
+            scoredDimensions = filteredDimensions;
 
             try {
                 rubricJson = objectMapper.writeValueAsString(filteredDimensions);
@@ -376,17 +484,18 @@ public class EvaluationReportService {
             }
         } else {
             // Deterministic Fallback Score Math
+            // QB-59: FIX-01 — remove artificial score caps; compute from ledger executionScore & candidateTurns
             if (executionUnverifiable) {
-                technicalScore = Math.min(80, 50 + (int) candidateTurns * 3);
-                codeQualityScore = Math.min(75, 50 + (int) candidateTurns * 2);
-                problemSolvingScore = Math.min(75, 45 + (int) candidateTurns * 3);
+                technicalScore = Math.min(100, 50 + (int) candidateTurns * 3);
+                codeQualityScore = Math.min(100, 50 + (int) candidateTurns * 2);
+                problemSolvingScore = Math.min(100, 45 + (int) candidateTurns * 3);
             } else {
-                technicalScore = Math.min(executionScore, 60);
-                codeQualityScore = Math.min(executionScore, (int) Math.round(40 + 0.2 * executionScore));
-                problemSolvingScore = Math.min(70, 30 + executionScore / 2);
+                technicalScore = executionScore;
+                codeQualityScore = Math.min(100, 50 + (int) Math.round(0.3 * executionScore));
+                problemSolvingScore = Math.min(100, 30 + (executionScore / 2) + (recovered ? 10 : 0));
             }
-            communicationScore = Math.min(75, 30 + (int) candidateTurns * 5);
-            requirementsClarityScore = Math.min(60, 40);
+            communicationScore = Math.min(100, 30 + (int) candidateTurns * 5);
+            requirementsClarityScore = Math.min(100, 40 + (int) candidateTurns * 5);
 
             // Dynamic Fallback Narratives based on lowest dimensions & execution stats
             if (allExecutionsFailedByEngine) {
@@ -466,7 +575,22 @@ public class EvaluationReportService {
         codeQualityScore = Math.max(0, Math.min(100, codeQualityScore));
         requirementsClarityScore = Math.max(0, Math.min(100, requirementsClarityScore));
 
-        int overallScore = (technicalScore + problemSolvingScore + communicationScore + codeQualityScore + integrityScore) / 5;
+        // QB-59: FIX-02 — decouple integrityScore from overallScore; apply CODING weights (30/20/20/15/15) or track rubric weights
+        int overallScore;
+        if (isCodingTrack) {
+            overallScore = (int) (0.30 * technicalScore
+                    + 0.20 * codeQualityScore
+                    + 0.20 * requirementsClarityScore
+                    + 0.15 * communicationScore
+                    + 0.15 * problemSolvingScore
+                    + 1e-9);
+        } else if (rubricLlmGenerated && !scoredDimensions.isEmpty()) {
+            overallScore = computeNonCodingWeightedOverall(trackUpper, scoredDimensions,
+                    technicalScore, problemSolvingScore, communicationScore, codeQualityScore, requirementsClarityScore);
+        } else {
+            overallScore = (technicalScore + problemSolvingScore + communicationScore + codeQualityScore + requirementsClarityScore) / 5;
+        }
+        overallScore = Math.max(0, Math.min(100, overallScore));
 
         // Hiring Verdict Thresholds (M1.5 Rule: verifiedPasses >= 1 required for HIRE / STRONG_HIRE, unless all runs were engine errors or platform degraded)
         HiringVerdict verdict;
@@ -488,11 +612,12 @@ public class EvaluationReportService {
             verdict = HiringVerdict.NO_HIRE;
         }
 
-        // P2 Fix: Premature / Abandoned Session Guard (< 180 seconds or < 3 candidate turns)
+        // QB-59: FIX-04 — evidence-based premature-session guard (fast verified solves keep computed verdict)
         long dialogueTurns = transcript.stream()
                 .filter(m -> "CANDIDATE".equalsIgnoreCase(m.senderRole()) && !"CODE_EXECUTION".equalsIgnoreCase(m.messageType()))
                 .count();
-        if (durationSeconds < 180 || candidateTurns < 3) {
+        boolean belowMinimumWindow = durationSeconds < 180 || candidateTurns < 3;
+        if (verifiedPasses == 0 && dialogueTurns < 3) {
             verdict = HiringVerdict.NO_HIRE;
             if (dialogueTurns == 0 && totalExecutionRuns == 0) {
                 // F5.1 (D8) & V4-06: Zero-evidence verdict prose template ONLY when true 0 dialogue turns AND 0 code executions
@@ -506,6 +631,8 @@ public class EvaluationReportService {
             } else {
                 executiveSummary += String.format(" Assessment ended prematurely (%d min, %d turns); minimum viable interview threshold (minimum 3 minutes and at least 3 candidate turns) was not reached.", executedMinutes, candidateTurns);
             }
+        } else if (belowMinimumWindow) {
+            executiveSummary += String.format(" Short-session disclosure (%d min, %d turns): verified execution evidence present; verdict reflects executed evidence.", executedMinutes, candidateTurns);
         }
 
         String planVsActualJson = null;
@@ -774,7 +901,8 @@ public class EvaluationReportService {
             return executedSectionTypes.stream().anyMatch(s -> s.contains("LLD") || s.contains("LOW_LEVEL"));
         }
         // SYSTEM_DESIGN dimensions: require SYSTEM_DESIGN executed or standalone track
-        if (upper.contains("ARCHITECTURE") || upper.contains("SCALABILITY") || upper.contains("TRADE_OFFS") || upper.contains("SYSTEM_DESIGN") || upper.contains("COMMUNICATION_DESIGN") || upper.contains("RIGOR")) {
+        // QB-59: use exact match for "RIGOR" so AGENTIC_ENGINEERING's "EVALUATION_RIGOR" is not filtered as SYSTEM_DESIGN
+        if (upper.contains("ARCHITECTURE") || upper.contains("SCALABILITY") || upper.contains("TRADE_OFFS") || upper.contains("SYSTEM_DESIGN") || upper.contains("COMMUNICATION_DESIGN") || "RIGOR".equals(upper)) {
             if (track != null && (track.toUpperCase().contains("SYSTEM_DESIGN") || track.toUpperCase().contains("ARCHITECTURE"))) {
                 return true;
             }
@@ -802,5 +930,59 @@ public class EvaluationReportService {
             return executedSectionTypes.stream().anyMatch(s -> s.contains("DSA") || s.contains("CORE") || s.contains("CODING"));
         }
         return true;
+    }
+
+    // QB-59: FIX-02 — track-specific RubricDimension weights for Non-CODING tracks
+    private static final Map<String, Double> NON_CODING_DIM_WEIGHTS = Map.ofEntries(
+            Map.entry("LEADERSHIP", 0.25),
+            Map.entry("CONFLICT_RESOLUTION", 0.20),
+            Map.entry("TEAMWORK", 0.20),
+            Map.entry("ADAPTABILITY", 0.15),
+            Map.entry("COMMUNICATION_BEHAVIORAL", 0.20),
+            Map.entry("TECHNICAL_DEPTH", 0.30),
+            Map.entry("PROJECT_IMPACT", 0.25),
+            Map.entry("PROBLEM_SOLVING", 0.20),
+            Map.entry("COMMUNICATION_RESUME", 0.15),
+            Map.entry("PROFESSIONALISM_RESUME", 0.10),
+            Map.entry("ARCHITECTURE", 0.30),
+            Map.entry("SCALABILITY", 0.25),
+            Map.entry("TRADE_OFFS", 0.20),
+            Map.entry("COMMUNICATION_DESIGN", 0.15),
+            Map.entry("RIGOR", 0.10),
+            Map.entry("TOOL_ORCHESTRATION", 0.25),
+            Map.entry("PROMPT_ENGINEERING", 0.20),
+            Map.entry("CONTEXT_MANAGEMENT", 0.20),
+            Map.entry("EVALUATION_RIGOR", 0.20),
+            Map.entry("SAFETY_GUARDRAILS", 0.15),
+            Map.entry("TRIAGE_ACCURACY", 0.25),
+            Map.entry("MITIGATION_SPEED", 0.20),
+            Map.entry("ROOT_CAUSE_ANALYSIS", 0.20),
+            Map.entry("COMMUNICATION_INCIDENT", 0.20),
+            Map.entry("POSTMORTEM_QUALITY", 0.15)
+    );
+
+    private int computeNonCodingWeightedOverall(
+            String trackUpper,
+            List<AiRubricClient.DimensionScoreDto> dimensions,
+            int technicalScore,
+            int problemSolvingScore,
+            int communicationScore,
+            int codeQualityScore,
+            int requirementsClarityScore
+    ) {
+        double weightedSum = 0.0;
+        double weightTotal = 0.0;
+        for (AiRubricClient.DimensionScoreDto d : dimensions) {
+            if (d.dimension() == null) continue;
+            Double w = NON_CODING_DIM_WEIGHTS.get(d.dimension().toUpperCase());
+            if (w != null && w > 0.0) {
+                weightedSum += w * d.score();
+                weightTotal += w;
+            }
+        }
+        if (weightTotal > 0.0) {
+            return (int) (weightedSum / weightTotal + 1e-9);
+        }
+        return (technicalScore + problemSolvingScore + communicationScore + codeQualityScore + requirementsClarityScore) / 5;
     }
 }

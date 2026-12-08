@@ -30,7 +30,21 @@ public enum RubricDimension {
     SCALABILITY(RubricSchema.SYSTEM_DESIGN, 0.25, "Horizontal partitioning, caching tiers, read/write replicas, and backpressure mechanisms?"),
     TRADE_OFFS(RubricSchema.SYSTEM_DESIGN, 0.20, "Rigorous CAP theorem, consistency models (strong vs eventual), and cost/complexity trade-offs?"),
     COMMUNICATION_DESIGN(RubricSchema.SYSTEM_DESIGN, 0.15, "Clear whiteboard communication, systematic requirements gathering, and structured presentation?"),
-    RIGOR(RubricSchema.SYSTEM_DESIGN, 0.10, "Reliability, failover mechanics, monitoring, rate limiting, and failure blast-radius containment?");
+    RIGOR(RubricSchema.SYSTEM_DESIGN, 0.10, "Reliability, failover mechanics, monitoring, rate limiting, and failure blast-radius containment?"),
+
+    // QB-59: AGENTIC_ENGINEERING dimensions (sum = 1.00)
+    TOOL_ORCHESTRATION(RubricSchema.AGENTIC_ENGINEERING, 0.25, "Sound MCP/tool schema contracts, argument sanitization, and deterministic tool routing?"),
+    PROMPT_ENGINEERING(RubricSchema.AGENTIC_ENGINEERING, 0.20, "Clear system instructions, structured output constraints, and prompt-injection delimiters?"),
+    CONTEXT_MANAGEMENT(RubricSchema.AGENTIC_ENGINEERING, 0.20, "Effective token budgeting, memory summarization, and state retention across turns?"),
+    EVALUATION_RIGOR(RubricSchema.AGENTIC_ENGINEERING, 0.20, "Deterministic verification loops, regression harnesses, and honest failure detection?"),
+    SAFETY_GUARDRAILS(RubricSchema.AGENTIC_ENGINEERING, 0.15, "Permission scoping, loop breakers, egress bounds, and human-in-the-loop gates?"),
+
+    // QB-59: SYSTEM_TROUBLESHOOTING dimensions (sum = 1.00)
+    TRIAGE_ACCURACY(RubricSchema.SYSTEM_TROUBLESHOOTING, 0.25, "Accurate symptom isolation from logs, metrics, and distributed traces without guessing?"),
+    MITIGATION_SPEED(RubricSchema.SYSTEM_TROUBLESHOOTING, 0.20, "Prioritized blast-radius containment and safe rollback/circuit-breaking actions?"),
+    ROOT_CAUSE_ANALYSIS(RubricSchema.SYSTEM_TROUBLESHOOTING, 0.20, "Rigorous causal chain linking underlying bottleneck or deadlock to observed outage?"),
+    COMMUNICATION_INCIDENT(RubricSchema.SYSTEM_TROUBLESHOOTING, 0.20, "Clear, calm status updates, hypothesis articulation, and stakeholder coordination?"),
+    POSTMORTEM_QUALITY(RubricSchema.SYSTEM_TROUBLESHOOTING, 0.15, "Actionable preventive guardrails, monitoring alerts, and regression safeguards?");
 
     private final RubricSchema schema;
     private final double weight;

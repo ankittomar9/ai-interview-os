@@ -98,7 +98,12 @@ public class VaultController {
 
         if (folderPath != null) {
             try {
-                Path manifestPath = Paths.get(folderPath, "manifest.json");
+                // QB-59: resolve relative folderPath under vaultProperties.getRoot() instead of JVM CWD
+                Path rawFolder = Paths.get(folderPath);
+                Path resolvedFolder = rawFolder.isAbsolute()
+                        ? rawFolder
+                        : Paths.get(vaultProperties.getRoot()).resolve(rawFolder);
+                Path manifestPath = resolvedFolder.resolve("manifest.json");
                 if (Files.exists(manifestPath)) {
                     VaultArchiveService.ManifestPayload manifest = objectMapper.readValue(
                             manifestPath.toFile(),

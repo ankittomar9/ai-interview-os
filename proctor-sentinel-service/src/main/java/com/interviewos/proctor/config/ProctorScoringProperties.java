@@ -18,4 +18,9 @@ public class ProctorScoringProperties {
     private int noSpeechGapPenalty = 5;
     private int noSpeechGapMaxPenalty = 15;
     private int noSpeechGapThresholdSeconds = 60;
+    // QB-59: penalties for previously unscored telemetry event types
+    private int copyAttemptPenalty = 5;
+    private int idleTimeoutPenalty = 5;
+    private int shareLostPenalty = 8;
+    private int verifyScreenRejectedPenalty = 10;
 }

@@ -574,7 +574,8 @@ public class AiOrchestratorService {
             try {
                 AiClient providerClient = clientFactory.getClient(provider);
                 String attemptApiKey = (provider == effectiveProvider) ? effectiveApiKey : null;
-                String modelName = request.modelName() != null ? request.modelName() : "dialogue";
+                // QB-59: only primary provider keeps explicit modelName; failover uses task keyword
+                String modelName = resolveFailoverModelName(provider, effectiveProvider, request.modelName(), "dialogue");
                 String rawResponse = providerClient.generateCompletion(provider, systemInstruction, userPrompt, attemptApiKey, modelName);
                 JsonNode root = parseAndValidateDialogueJson(rawResponse, provider);
                 if (providerStatusService != null) {
@@ -952,6 +953,31 @@ public class AiOrchestratorService {
         return root;
     }
 
+    // QB-59: prevent primary provider model string (e.g. gemini-*) from leaking into failover providers
+    private static String resolveFailoverModelName(
+            ModelProvider attemptProvider,
+            ModelProvider primaryProvider,
+            String requestedModel,
+            String defaultTaskKeyword
+    ) {
+        if (attemptProvider == primaryProvider) {
+            return (requestedModel != null && !requestedModel.isBlank()) ? requestedModel : defaultTaskKeyword;
+        }
+        if (requestedModel != null && isTaskKeyword(requestedModel)) {
+            return requestedModel.trim();
+        }
+        return defaultTaskKeyword;
+    }
+
+    private static boolean isTaskKeyword(String s) {
+        if (s == null) return false;
+        String lower = s.trim().toLowerCase();
+        return lower.equals("dialogue") || lower.equals("conversation")
+                || lower.equals("fast") || lower.equals("hints") || lower.equals("intent")
+                || lower.equals("eval") || lower.equals("rubric") || lower.equals("report")
+                || lower.equals("stt") || lower.equals("default");
+    }
+
     String executeWithProviderFailover(
             ModelProvider primaryProvider,
             String systemInstruction,
@@ -965,7 +991,9 @@ public class AiOrchestratorService {
             try {
                 AiClient providerClient = clientFactory.getClient(provider);
                 String effectiveKey = (provider == primaryProvider) ? apiKey : null;
-                String res = providerClient.generateCompletion(provider, systemInstruction, userPrompt, effectiveKey, modelName);
+                // QB-59: use task keyword on failover providers
+                String attemptModel = resolveFailoverModelName(provider, primaryProvider, modelName, "dialogue");
+                String res = providerClient.generateCompletion(provider, systemInstruction, userPrompt, effectiveKey, attemptModel);
                 if (res != null && !res.isBlank()) {
                     if (providerStatusService != null) {
                         providerStatusService.recordOutcome(provider, "OK", 200);
@@ -1320,7 +1348,9 @@ public class AiOrchestratorService {
             try {
                 AiClient client = clientFactory.getClient(p);
                 String effectiveKey = (p == provider) ? request.apiKey() : null;
-                String rawHandoff = client.generateCompletion(p, systemPrompt, "Please deliver the transition narration now.", effectiveKey, modelName);
+                // QB-59: use task keyword on failover providers
+                String attemptModel = resolveFailoverModelName(p, provider, modelName, "dialogue");
+                String rawHandoff = client.generateCompletion(p, systemPrompt, "Please deliver the transition narration now.", effectiveKey, attemptModel);
                 if (rawHandoff == null || rawHandoff.isBlank()) {
                     throw new IllegalArgumentException("Provider " + p + " returned blank handoff response");
                 }

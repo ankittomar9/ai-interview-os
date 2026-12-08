@@ -185,10 +185,12 @@ public class LldMavenRunner implements TrackRunner {
             String cmdScript = "cd /workspace && rm -rf target/surefire-reports && mvn -o -B test; echo MVN_EXIT:$?; " +
                     "echo ===SUREFIRE_START; for f in target/surefire-reports/TEST-*.xml; do [ -f \"$f\" ] && echo ===FILE:$f && cat \"$f\"; done; echo ===SUREFIRE_END";
 
-            CreateContainerResponse container = dockerClient.createContainerCmd(runnerImage)
-                    .withHostConfig(hostConfig)
-                    .withCmd("sh", "-c", cmdScript)
-                    .exec();
+            CreateContainerResponse container = executeWithNoHttpRetry(() ->
+                    dockerClient.createContainerCmd(runnerImage)
+                            .withHostConfig(hostConfig)
+                            .withCmd("sh", "-c", cmdScript)
+                            .exec(),
+                    "createContainer(volume)");
 
             containerId = container.getId();
 
@@ -213,13 +215,22 @@ public class LldMavenRunner implements TrackRunner {
             }
 
             // 3. Copy canonical overlay directly over /workspace in the container
-            dockerClient.copyArchiveToContainerCmd(containerId)
-                    .withHostResource(tempHiddenTestsDir.toAbsolutePath().toString())
-                    .withRemotePath("/workspace")
-                    .withDirChildrenOnly(true)
-                    .exec();
+            final String cidForCopy = containerId;
+            final String overlayPath = tempHiddenTestsDir.toAbsolutePath().toString();
+            executeWithNoHttpRetry(() -> {
+                dockerClient.copyArchiveToContainerCmd(cidForCopy)
+                        .withHostResource(overlayPath)
+                        .withRemotePath("/workspace")
+                        .withDirChildrenOnly(true)
+                        .exec();
+                return null;
+            }, "copyArchiveToContainer(volume)");
 
-            dockerClient.startContainerCmd(containerId).exec();
+            final String cidForStart = containerId;
+            executeWithNoHttpRetry(() -> {
+                dockerClient.startContainerCmd(cidForStart).exec();
+                return null;
+            }, "startContainer(volume)");
 
             // Collect logs
             StringBuilder logOutput = new StringBuilder();
@@ -310,21 +321,31 @@ public class LldMavenRunner implements TrackRunner {
             String cmdScript = "cd /workspace && rm -rf target/surefire-reports && mvn -o -B test; echo MVN_EXIT:$?; " +
                     "echo ===SUREFIRE_START; for f in target/surefire-reports/TEST-*.xml; do [ -f \"$f\" ] && echo ===FILE:$f && cat \"$f\"; done; echo ===SUREFIRE_END";
 
-            CreateContainerResponse container = dockerClient.createContainerCmd(runnerImage)
-                    .withHostConfig(hostConfig)
-                    .withCmd("sh", "-c", cmdScript)
-                    .exec();
+            CreateContainerResponse container = executeWithNoHttpRetry(() ->
+                    dockerClient.createContainerCmd(runnerImage)
+                            .withHostConfig(hostConfig)
+                            .withCmd("sh", "-c", cmdScript)
+                            .exec(),
+                    "createContainer");
 
             containerId = container.getId();
 
             // Stream candidate workspace files directly into container /workspace
-            dockerClient.copyArchiveToContainerCmd(containerId)
-                    .withHostResource(workspaceDir.getAbsolutePath())
-                    .withRemotePath("/workspace")
-                    .withDirChildrenOnly(true)
-                    .exec();
+            final String cidForCopy = containerId;
+            executeWithNoHttpRetry(() -> {
+                dockerClient.copyArchiveToContainerCmd(cidForCopy)
+                        .withHostResource(workspaceDir.getAbsolutePath())
+                        .withRemotePath("/workspace")
+                        .withDirChildrenOnly(true)
+                        .exec();
+                return null;
+            }, "copyArchiveToContainer");
 
-            dockerClient.startContainerCmd(containerId).exec();
+            final String cidForStart = containerId;
+            executeWithNoHttpRetry(() -> {
+                dockerClient.startContainerCmd(cidForStart).exec();
+                return null;
+            }, "startContainer");
 
             // Collect logs
             StringBuilder logOutput = new StringBuilder();
@@ -583,6 +604,34 @@ public class LldMavenRunner implements TrackRunner {
         int shown = Math.min(paths.size(), 10);
         String joined = String.join(", ", paths.subList(0, shown));
         return paths.size() > shown ? joined + ", ...(" + (paths.size() - shown) + " more)" : joined;
+    }
+
+    // QB-59: single retry on transient stale keep-alive NoHttpResponseException from docker-socket-proxy
+    static <T> T executeWithNoHttpRetry(java.util.function.Supplier<T> action, String operation) {
+        try {
+            return action.get();
+        } catch (RuntimeException ex) {
+            if (isNoHttpResponseException(ex)) {
+                log.warn("QB-59: Transient NoHttpResponseException on {}; retrying once...", operation);
+                return action.get();
+            }
+            throw ex;
+        }
+    }
+
+    static boolean isNoHttpResponseException(Throwable t) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth < 16) {
+            String name = cur.getClass().getName();
+            String msg = cur.getMessage();
+            if (name.contains("NoHttpResponse") || (msg != null && msg.contains("NoHttpResponse"))) {
+                return true;
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return false;
     }
 
     private void cleanupDirectory(Path dir) {

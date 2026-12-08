@@ -13,7 +13,9 @@ ai:
   providers:
     gemini:
       endpoint: "https://generativelanguage.googleapis.com/v1beta/models/"
-      default-model: ${GEMINI_MODEL:gemini-3.5-flash}
+      # QB-59: flash-lite default (1.1-1.8s) + optional thinkingBudget
+      default-model: ${GEMINI_MODEL:gemini-3.5-flash-lite}
+      thinking-budget: ${GEMINI_THINKING_BUDGET:}
       api-key: ${GEMINI_API_KEY:}
     groq:
       endpoint: "https://api.groq.com/openai/v1/chat/completions"

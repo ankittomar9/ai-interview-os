@@ -124,18 +124,24 @@ public class SqlPostgresRunner implements TrackRunner {
                     .withNanoCPUs(2_000_000_000L)    // 2 CPUs
                     .withAutoRemove(false);
 
-            CreateContainerResponse container = dockerClient.createContainerCmd(postgresImage != null ? postgresImage : DEFAULT_IMAGE)
-                    .withName(containerName)
-                    .withHostConfig(hostConfig)
-                    .withEnv(
-                            "POSTGRES_USER=" + DB_USER,
-                            "POSTGRES_PASSWORD=" + DB_PASSWORD,
-                            "POSTGRES_DB=" + DB_NAME
-                    )
-                    .exec();
+            CreateContainerResponse container = executeWithNoHttpRetry(() ->
+                    dockerClient.createContainerCmd(postgresImage != null ? postgresImage : DEFAULT_IMAGE)
+                            .withName(containerName)
+                            .withHostConfig(hostConfig)
+                            .withEnv(
+                                    "POSTGRES_USER=" + DB_USER,
+                                    "POSTGRES_PASSWORD=" + DB_PASSWORD,
+                                    "POSTGRES_DB=" + DB_NAME
+                            )
+                            .exec(),
+                    "createContainer");
 
             containerId = container.getId();
-            dockerClient.startContainerCmd(containerId).exec();
+            final String cidForStart = containerId;
+            executeWithNoHttpRetry(() -> {
+                dockerClient.startContainerCmd(cidForStart).exec();
+                return null;
+            }, "startContainer");
 
             // Resolve reachable JDBC connection string
             conn = establishConnectionWithRetry(containerId, containerName);
@@ -288,7 +294,11 @@ public class SqlPostgresRunner implements TrackRunner {
         // Also check mapped port on localhost for non-containerized host execution
         Integer mappedPort = null;
         try {
-            InspectContainerResponse inspect = dockerClient.inspectContainerCmd(containerId).exec();
+            // QB-59: single retry on transient NoHttpResponseException during inspect
+            InspectContainerResponse inspect = executeWithNoHttpRetry(
+                    () -> dockerClient.inspectContainerCmd(containerId).exec(),
+                    "inspectContainer"
+            );
             if (inspect.getNetworkSettings() != null && inspect.getNetworkSettings().getPorts() != null) {
                 Ports.Binding[] bindings = inspect.getNetworkSettings().getPorts().getBindings().get(ExposedPort.tcp(5432));
                 if (bindings != null && bindings.length > 0 && bindings[0].getHostPortSpec() != null) {
@@ -385,7 +395,10 @@ public class SqlPostgresRunner implements TrackRunner {
 
     private void ensureImagePresent(String imageName) {
         try {
-            dockerClient.inspectImageCmd(imageName).exec();
+            executeWithNoHttpRetry(() -> {
+                dockerClient.inspectImageCmd(imageName).exec();
+                return null;
+            }, "inspectImage");
         } catch (Exception e) {
             log.info("📥 Image '{}' not cached locally. Pulling...", imageName);
             try {
@@ -397,6 +410,34 @@ public class SqlPostgresRunner implements TrackRunner {
                 log.warn("⚠️ Could not pull image '{}': {}", imageName, pullEx.getMessage());
             }
         }
+    }
+
+    // QB-59: single retry on transient stale keep-alive NoHttpResponseException from docker-socket-proxy
+    static <T> T executeWithNoHttpRetry(java.util.function.Supplier<T> action, String operation) {
+        try {
+            return action.get();
+        } catch (RuntimeException ex) {
+            if (isNoHttpResponseException(ex)) {
+                log.warn("QB-59: Transient NoHttpResponseException on {}; retrying once...", operation);
+                return action.get();
+            }
+            throw ex;
+        }
+    }
+
+    static boolean isNoHttpResponseException(Throwable t) {
+        Throwable cur = t;
+        int depth = 0;
+        while (cur != null && depth < 16) {
+            String name = cur.getClass().getName();
+            String msg = cur.getMessage();
+            if (name.contains("NoHttpResponse") || (msg != null && msg.contains("NoHttpResponse"))) {
+                return true;
+            }
+            cur = cur.getCause();
+            depth++;
+        }
+        return false;
     }
 
     private synchronized void ensureDockerInitialized() {

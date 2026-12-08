@@ -81,6 +81,23 @@ public class ProctorSentinelService {
                 }
                 long duration = e.getDurationSeconds() != null ? e.getDurationSeconds() : 60L;
                 anomalyFlags.add("Extended absence/silence gap detected: " + duration + " seconds without candidate speech or activity.");
+            } else if (e.getEventType() == TelemetryEventType.COPY_ATTEMPT) {
+                // QB-59: score previously unscored integrity/lifecycle events
+                totalPenalty += scoringProperties.getCopyAttemptPenalty();
+                anomalyFlags.add("Clipboard copy attempt detected during proctored interview.");
+            } else if (e.getEventType() == TelemetryEventType.IDLE_TIMEOUT) {
+                // QB-59: score idle timeout event
+                totalPenalty += scoringProperties.getIdleTimeoutPenalty();
+                long duration = e.getDurationSeconds() != null ? e.getDurationSeconds() : 0L;
+                anomalyFlags.add("Candidate inactivity timeout recorded" + (duration > 0 ? " (" + duration + "s)." : "."));
+            } else if (e.getEventType() == TelemetryEventType.SHARE_LOST) {
+                // QB-59: score screen share loss event
+                totalPenalty += scoringProperties.getShareLostPenalty();
+                anomalyFlags.add("Screen share interrupted or stopped during proctored interview.");
+            } else if (e.getEventType() == TelemetryEventType.VERIFY_SCREEN_REJECTED) {
+                // QB-59: score non-monitor screen rejection during verification
+                totalPenalty += scoringProperties.getVerifyScreenRejectedPenalty();
+                anomalyFlags.add("Screen verification rejected (non-entire-monitor scope attempted).");
             }
         }
 

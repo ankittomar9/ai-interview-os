@@ -17,6 +17,10 @@ public interface SessionServiceClient {
     @GetMapping("/api/v1/sessions/{id}/transcript")
     List<TranscriptMessageDto> getSessionTranscript(@PathVariable("id") Long id);
 
+    // QB-59: structured submissionsLedger endpoint (FIX-03)
+    @GetMapping("/api/v1/sessions/{id}/submissions")
+    List<SubmissionEntryDto> getSessionSubmissions(@PathVariable("id") Long id);
+
     @GetMapping("/api/v1/problems/{slug}")
     ProblemDetailsDto getProblemBySlug(@PathVariable("slug") String slug);
 
@@ -100,6 +104,20 @@ public interface SessionServiceClient {
     ) {
         public record DroppedChunkDto(int seq, String kind, String reason) {}
     }
+
+    // QB-59: structured submissionsLedger entry mirrored from interview-session-service (FIX-03)
+    record SubmissionEntryDto(
+            String id,
+            String problemSlug,
+            String action,
+            String status,
+            int passedTests,
+            int totalTests,
+            double executionTimeMs,
+            double memoryUsedMb,
+            String codeSnippet,
+            java.time.LocalDateTime timestamp
+    ) {}
 
     record TranscriptMessageDto(
             Long id,

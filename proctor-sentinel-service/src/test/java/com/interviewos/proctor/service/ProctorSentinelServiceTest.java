@@ -52,15 +52,13 @@ class ProctorSentinelServiceTest {
     }
 
     @Test
-    @DisplayName("D7.1: Only the 8 lifecycle types produce integrityScore 100, tabSwitches 0, and CLEAN verdict")
+    @DisplayName("D7.1 / QB-59 FIX-12: Neutral/positive lifecycle types produce integrityScore 100, tabSwitches 0, and CLEAN verdict")
     void testLifecycleTypesProduceCleanScore() {
         Long sessionId = 1L;
         TelemetryEventType[] lifecycleTypes = {
                 TelemetryEventType.VERIFY_CAMERA_OK,
                 TelemetryEventType.VERIFY_MIC_OK,
                 TelemetryEventType.VERIFY_SCREEN_OK,
-                TelemetryEventType.VERIFY_SCREEN_REJECTED,
-                TelemetryEventType.SHARE_LOST,
                 TelemetryEventType.SHARE_RESTORED,
                 TelemetryEventType.SECONDARY_CAMERA_CONNECTED,
                 TelemetryEventType.SINGLE_CAMERA_ACKNOWLEDGED
@@ -82,7 +80,7 @@ class ProctorSentinelServiceTest {
         assertEquals(0, summary.keystrokeBurstCount());
         assertEquals(IntegrityRiskLevel.CLEAN, summary.riskLevel());
         assertTrue(summary.anomalyFlags().isEmpty());
-        assertEquals(8, summary.totalEventsCount());
+        assertEquals(6, summary.totalEventsCount());
     }
 
     @Test
@@ -300,5 +298,49 @@ class ProctorSentinelServiceTest {
         assertEquals(85, summary.integrityScore());
         assertEquals(IntegrityRiskLevel.CLEAN, summary.riskLevel());
         assertEquals(4, summary.anomalyFlags().size());
+    }
+
+    @Test
+    @DisplayName("QB-59 FIX-12: COPY_ATTEMPT (-5), IDLE_TIMEOUT (-5), SHARE_LOST (-8), VERIFY_SCREEN_REJECTED (-10) apply penalties and anomaly flags")
+    void testQb59_FourNewEventsPenalizedAndFlagged() {
+        Long sessionId = 5901L;
+        List<TelemetryEvent> events = List.of(
+                createEvent(1L, sessionId, TelemetryEventType.COPY_ATTEMPT, 120, null, false),
+                createEvent(2L, sessionId, TelemetryEventType.IDLE_TIMEOUT, null, 120L, false),
+                createEvent(3L, sessionId, TelemetryEventType.SHARE_LOST, null, null, false),
+                createEvent(4L, sessionId, TelemetryEventType.VERIFY_SCREEN_REJECTED, null, null, false)
+        );
+        when(eventRepository.findBySessionIdOrderByTimestampAsc(sessionId)).thenReturn(events);
+
+        TelemetrySummaryResponse summary = proctorService.getSessionSummary(sessionId);
+
+        // Total penalty = 5 + 5 + 8 + 10 = 28 -> 100 - 28 = 72
+        assertEquals(72, summary.integrityScore());
+        assertEquals(4, summary.anomalyFlags().size());
+        assertTrue(summary.anomalyFlags().stream().anyMatch(f -> f.contains("copy attempt")));
+        assertTrue(summary.anomalyFlags().stream().anyMatch(f -> f.contains("inactivity timeout")));
+        assertTrue(summary.anomalyFlags().stream().anyMatch(f -> f.contains("Screen share interrupted")));
+        assertTrue(summary.anomalyFlags().stream().anyMatch(f -> f.contains("rejected")));
+    }
+
+    @Test
+    @DisplayName("QB-59 FIX-12: Single COPY_ATTEMPT penalty equals default 5 and neutral events add 0")
+    void testQb59_IndividualPenaltyAndNeutralEvents() {
+        Long s1 = 5902L;
+        when(eventRepository.findBySessionIdOrderByTimestampAsc(s1)).thenReturn(List.of(
+                createEvent(10L, s1, TelemetryEventType.COPY_ATTEMPT, 50, null, false),
+                createEvent(11L, s1, TelemetryEventType.TAB_FOCUS, null, null, false)
+        ));
+        TelemetrySummaryResponse r1 = proctorService.getSessionSummary(s1);
+        assertEquals(95, r1.integrityScore());
+        assertEquals(1, r1.anomalyFlags().size());
+
+        Long s2 = 5903L;
+        when(eventRepository.findBySessionIdOrderByTimestampAsc(s2)).thenReturn(List.of(
+                createEvent(12L, s2, TelemetryEventType.VERIFY_SCREEN_REJECTED, null, null, false)
+        ));
+        TelemetrySummaryResponse r2 = proctorService.getSessionSummary(s2);
+        assertEquals(90, r2.integrityScore());
+        assertEquals(1, r2.anomalyFlags().size());
     }
 }

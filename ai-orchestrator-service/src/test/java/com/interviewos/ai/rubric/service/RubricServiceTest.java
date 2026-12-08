@@ -311,7 +311,8 @@ class RubricServiceTest {
 
         assertThat(response.llmGenerated()).isTrue();
         assertThat(response.dimensions()).hasSize(5);
-        org.mockito.Mockito.verify(egressTracker, org.mockito.Mockito.times(1))
+        // QB-59: FIX-07 removed pre-dispatch GROQ_RUBRIC_PRIMARY egress count; OpenAiCompatibleClient records real outbound attempt only
+        org.mockito.Mockito.verify(egressTracker, org.mockito.Mockito.never())
                 .recordCloudCall("GROQ_RUBRIC_PRIMARY");
         org.mockito.Mockito.verify(mockGroq, org.mockito.Mockito.times(1))
                 .generateCompletion(eq(ModelProvider.GROQ), any(), any(), any(), eq("eval"));

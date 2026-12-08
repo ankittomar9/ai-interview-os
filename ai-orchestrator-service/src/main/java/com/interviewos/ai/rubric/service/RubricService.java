@@ -69,6 +69,10 @@ public class RubricService {
     @Value("${ai.providers.groq.api-key:${GROQ_API_KEY:}}")
     private String groqApiKey = "";
 
+    // QB-59: Gemini key for rubric cross-provider failover
+    @Value("${ai.providers.gemini.api-key:${GEMINI_API_KEY:}}")
+    private String geminiApiKey = "";
+
     @Value("${ai.rubric.allow-cloud-fallback:${rubric.allow-cloud-fallback:true}}")
     private boolean allowCloudFallback = true;
 
@@ -85,10 +89,16 @@ public class RubricService {
             return RubricResponse.emptyFallback(schema);
         }
 
+        String systemInstruction = buildSystemInstruction(schema);
+        String userPrompt = buildSanitizedUserPrompt(request);
+
         AiClient resolvedClient;
         ModelProvider effectiveProvider = provider;
         try {
             resolvedClient = clientFactory.getClient(provider);
+            if (resolvedClient == null) {
+                throw new IllegalStateException("No client registered for " + provider);
+            }
         } catch (Exception e) {
             log.warn("⚠️ Failed to resolve AI client for rubric provider '{}': {}. Checking cloud fallback policy.",
                     provider, e.getMessage());
@@ -96,19 +106,29 @@ public class RubricService {
                 log.info("☁️ Cloud fallback disabled (strict-purity mode). Using deterministic scoring.");
                 return RubricResponse.emptyFallback(schema);
             }
-            try {
-                resolvedClient = clientFactory.getClient(ModelProvider.GROQ);
-                effectiveProvider = ModelProvider.GROQ;
-                egressTracker.recordCloudCall("GROQ_RUBRIC_FALLBACK");
-            } catch (Exception groqResolveErr) {
-                return RubricResponse.emptyFallback(schema);
+            // QB-59: try GROQ (if not failed primary) then GEMINI cross-provider fallback before deterministic
+            if (provider != ModelProvider.GROQ) {
+                try {
+                    resolvedClient = clientFactory.getClient(ModelProvider.GROQ);
+                    if (resolvedClient != null) {
+                        effectiveProvider = ModelProvider.GROQ;
+                        egressTracker.recordCloudCall("GROQ_RUBRIC_FALLBACK");
+                    } else {
+                        resolvedClient = null;
+                    }
+                } catch (Exception groqResolveErr) {
+                    resolvedClient = null;
+                }
+            } else {
+                resolvedClient = null;
+            }
+            if (resolvedClient == null) {
+                RubricResponse geminiRes = tryGeminiRubricFallback(schema, systemInstruction, userPrompt, request);
+                return geminiRes != null ? geminiRes : RubricResponse.emptyFallback(schema);
             }
         }
         final AiClient client = resolvedClient;
         final ModelProvider activeProvider = effectiveProvider;
-
-        String systemInstruction = buildSystemInstruction(schema);
-        String userPrompt = buildSanitizedUserPrompt(request);
 
         try {
             String rawResponse;
@@ -136,16 +156,18 @@ public class RubricService {
                         rawResponse = executeGroqWithHonestRetry(groqClient, systemInstruction, userPrompt, effectiveGroqKey);
                     } catch (Exception groqErr) {
                         log.error("Groq fallback also failed: {}", groqErr.getMessage());
-                        return RubricResponse.emptyFallback(schema);
+                        // QB-59: attempt GEMINI failover if key resolvable before deterministic fallback
+                        RubricResponse geminiRes = tryGeminiRubricFallback(schema, systemInstruction, userPrompt, request);
+                        return geminiRes != null ? geminiRes : RubricResponse.emptyFallback(schema);
                     }
                 }
             } else {
-                egressTracker.recordCloudCall(provider.name() + "_RUBRIC_PRIMARY");
-                if (provider == ModelProvider.GROQ) {
+                // QB-59: removed pre-dispatch egressTracker.recordCloudCall; AiClient records per real HTTP attempt
+                if (activeProvider == ModelProvider.GROQ) {
                     rawResponse = executeGroqWithHonestRetry(client, systemInstruction, userPrompt, configuredApiKey);
                 } else {
                     rawResponse = client.generateCompletion(
-                            provider,
+                            activeProvider,
                             systemInstruction,
                             userPrompt,
                             configuredApiKey,
@@ -154,29 +176,96 @@ public class RubricService {
                 }
             }
 
-            String cleanJson = JsonCleaner.extractPureJson(rawResponse);
-            LlmRubricPayload parsed = objectMapper.readValue(cleanJson, LlmRubricPayload.class);
-
-            if (parsed == null || parsed.dimensions == null || parsed.dimensions.isEmpty()) {
-                log.warn("⚠️ LLM rubric response parsed to empty structure. Returning deterministic fallback.");
-                return RubricResponse.emptyFallback(schema);
+            RubricResponse parsedRes = parseAndBuildRubricResponse(rawResponse, schema, request);
+            if (parsedRes != null) {
+                return parsedRes;
             }
-
-            List<DimensionScore> validatedDims = validateAndSanitizeDimensionQuotes(parsed.dimensions, request.transcript());
-
-            return new RubricResponse(
-                    validatedDims,
-                    parsed.strengths != null ? parsed.strengths : List.of(),
-                    parsed.weaknesses != null ? parsed.weaknesses : List.of(),
-                    parsed.studyPlan != null ? parsed.studyPlan : List.of(),
-                    parsed.executiveSummary != null ? parsed.executiveSummary : "",
-                    true
-            );
+            if (activeProvider != ModelProvider.GEMINI && allowCloudFallback) {
+                RubricResponse geminiRes = tryGeminiRubricFallback(schema, systemInstruction, userPrompt, request);
+                if (geminiRes != null) return geminiRes;
+            }
+            return RubricResponse.emptyFallback(schema);
         } catch (Exception e) {
-            log.warn("⚠️ Failed to generate/parse LLM rubric with provider '{}': {}. Falling back to deterministic rubric.",
-                    provider, e.getMessage());
+            log.warn("⚠️ Failed to generate/parse LLM rubric with provider '{}': {}. Checking fallback.",
+                    activeProvider, e.getMessage());
+            // QB-59: cross-provider failover to GEMINI when primary call fails
+            if (activeProvider != ModelProvider.GEMINI && allowCloudFallback) {
+                RubricResponse geminiRes = tryGeminiRubricFallback(schema, systemInstruction, userPrompt, request);
+                if (geminiRes != null) return geminiRes;
+            }
             return RubricResponse.emptyFallback(schema);
         }
+    }
+
+    private RubricResponse tryGeminiRubricFallback(
+            com.interviewos.ai.rubric.model.RubricSchema schema,
+            String systemInstruction,
+            String userPrompt,
+            RubricEvaluationRequest request
+    ) {
+        if (!allowCloudFallback) {
+            return null;
+        }
+        String key = resolveGeminiApiKey();
+        if (key == null) {
+            return null;
+        }
+        try {
+            AiClient geminiClient = clientFactory.getClient(ModelProvider.GEMINI);
+            if (geminiClient == null) {
+                return null;
+            }
+            log.info("QB-59: Rubric failing over to GEMINI (key resolved)");
+            egressTracker.recordCloudCall("GEMINI_RUBRIC_FALLBACK");
+            String raw = geminiClient.generateCompletion(
+                    ModelProvider.GEMINI,
+                    systemInstruction,
+                    userPrompt,
+                    key,
+                    "eval"
+            );
+            return parseAndBuildRubricResponse(raw, schema, request);
+        } catch (Exception geminiErr) {
+            log.warn("QB-59: GEMINI rubric failover attempt failed: {}", geminiErr.getMessage());
+            return null;
+        }
+    }
+
+    private RubricResponse parseAndBuildRubricResponse(
+            String rawResponse,
+            com.interviewos.ai.rubric.model.RubricSchema schema,
+            RubricEvaluationRequest request
+    ) throws Exception {
+        String cleanJson = JsonCleaner.extractPureJson(rawResponse);
+        LlmRubricPayload parsed = objectMapper.readValue(cleanJson, LlmRubricPayload.class);
+        if (parsed == null || parsed.dimensions == null || parsed.dimensions.isEmpty()) {
+            log.warn("⚠️ LLM rubric response parsed to empty structure.");
+            return null;
+        }
+        List<DimensionScore> validatedDims = validateAndSanitizeDimensionQuotes(parsed.dimensions, request.transcript());
+        return new RubricResponse(
+                validatedDims,
+                parsed.strengths != null ? parsed.strengths : List.of(),
+                parsed.weaknesses != null ? parsed.weaknesses : List.of(),
+                parsed.studyPlan != null ? parsed.studyPlan : List.of(),
+                parsed.executiveSummary != null ? parsed.executiveSummary : "",
+                true
+        );
+    }
+
+    private String resolveGeminiApiKey() {
+        if (geminiApiKey != null && !geminiApiKey.isBlank()) {
+            return geminiApiKey.trim();
+        }
+        String envPrimary = System.getenv("GEMINI_API_KEY");
+        if (envPrimary != null && !envPrimary.isBlank()) {
+            return envPrimary.trim();
+        }
+        String envAlt = System.getenv("GEMINI_KEY");
+        if (envAlt != null && !envAlt.isBlank()) {
+            return envAlt.trim();
+        }
+        return null;
     }
 
     public static boolean isFallbackInterviewerTurn(TurnDto turn) {
